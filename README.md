@@ -2,6 +2,10 @@
 
 A native PengVIn mod for Grand Theft Auto VI that adjusts the first-person vehicle camera position.
 
+## Attribution
+
+Portions of FP Seat Height are adapted from fp-drivecam by reqlay (https://github.com/reqlay/fp-drivecam), used under the MIT License. Adapted portions include the camera-anchor layout and packed sector-position handling. FP Seat Height adds PengVIn integration, adjustable height and forward offsets, and persistent per-vehicle-model profiles.
+
 ## Features
 
 - Raise or lower the camera in 1 cm increments.

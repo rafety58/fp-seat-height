@@ -730,6 +730,7 @@ fn ped_component(
     Some(component)
 }
 
+// Adapted from reqlay/fp-drivecam packed-position handling; see LICENSE and README for attribution.
 fn shifted_packed_position(
     host: Host,
     address: usize,
