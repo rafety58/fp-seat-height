@@ -1,5 +1,5 @@
 name = "FP Seat Height"
-version = "0.1.1"
+version = "0.1.2"
 author = "Katie"
 description = "Adjusts the first-person vehicle camera anchor height."
 library = "libfp_seat_height.so"

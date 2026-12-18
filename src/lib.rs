@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
-    OnceLock,
-    Mutex,
+    Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
-use pengvin_mod::input::{VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_RMENU};
+use pengvin_mod::input::{
+    PAD_DPAD_DOWN, PAD_DPAD_LEFT, PAD_DPAD_RIGHT, PAD_DPAD_UP, PAD_RIGHT_SHOULDER, PAD_RIGHT_THUMB,
+    Pad, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_RMENU,
+};
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 
 const EXPECTED_IMAGE_SIZE: u32 = 0x0b06_d000;
@@ -61,10 +63,12 @@ static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 struct FpSeatHeight {
     host: Host,
     right_alt_down: AtomicBool,
+    gamepad_buttons: Mutex<HashMap<u32, u32>>,
 }
 
 impl NativeMod for FpSeatHeight {
     const HAS_KEY_LISTENER: bool = true;
+    const HAS_GAMEPAD_LISTENER: bool = true;
 
     fn init(host: Host) -> Result<Self, String> {
         validate_title(host)?;
@@ -94,14 +98,13 @@ impl NativeMod for FpSeatHeight {
 
         host.log(
             LogLevel::Info,
-            &format!(
-                "FP Seat Height initialized; loaded {profile_count} vehicle profiles."
-            ),
+            &format!("FP Seat Height initialized; loaded {profile_count} vehicle profiles."),
         );
 
         Ok(Self {
             host,
             right_alt_down: AtomicBool::new(false),
+            gamepad_buttons: Mutex::new(HashMap::new()),
         })
     }
 
@@ -138,21 +141,14 @@ impl NativeMod for FpSeatHeight {
             if model != 0 {
                 let message = format!(
                     "Vehicle profile: height {:+.2} m | forward {:+.2} m",
-                    profile.height,
-                    profile.forward
+                    profile.height, profile.forward
                 );
                 self.host.toast(&message, 1800);
             }
         }
     }
 
-    fn on_key(
-        &self,
-        vk: u8,
-        down: bool,
-        _repeats: u16,
-        _modifiers: u8,
-    ) -> bool {
+    fn on_key(&self, vk: u8, down: bool, _repeats: u16, _modifiers: u8) -> bool {
         // Track Right Alt itself, not generic Alt.
         if vk == VK_RMENU {
             self.right_alt_down.store(down, Ordering::Release);
@@ -175,43 +171,60 @@ impl NativeMod for FpSeatHeight {
             return true;
         }
 
-        let model = CURRENT_MODEL.load(Ordering::Acquire);
-        if model == 0 {
-            self.host.toast("Enter a vehicle to adjust its seat profile.", 1500);
-            return true;
-        }
-
-        if height_step != 0.0 {
-            let current = f32::from_bits(HEIGHT_BITS.load(Ordering::Acquire));
-            let next = (current + height_step).clamp(-0.30, 0.30);
-            HEIGHT_BITS.store(next.to_bits(), Ordering::Release);
-        }
-
-        if forward_step != 0.0 {
-            let current = f32::from_bits(FORWARD_BITS.load(Ordering::Acquire));
-            let next = (current + forward_step).clamp(-0.30, 0.30);
-            FORWARD_BITS.store(next.to_bits(), Ordering::Release);
-        }
-
-        let height = f32::from_bits(HEIGHT_BITS.load(Ordering::Acquire));
-        let forward = f32::from_bits(FORWARD_BITS.load(Ordering::Acquire));
-        if let Err(error) = save_profile(
-            model,
-            VehicleProfile { height, forward },
-        ) {
-            self.host.log(
-                LogLevel::Error,
-                &format!("Could not save vehicle profile: {error}"),
-            );
-        }
-
-        let message = format!(
-            "Height: {:+.2} m | Forward: {:+.2} m",
-            height, forward
-        );
-        self.host.toast(&message, 1500);
-
+        self.adjust_profile(height_step, forward_step);
         true
+    }
+
+    fn on_gamepad(&self, slot: u32, connected: bool, pad: &mut Pad) -> u32 {
+        if !connected {
+            self.gamepad_buttons
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&slot);
+            return 0;
+        }
+
+        let buttons = pad.buttons;
+        let previous = {
+            let mut states = self
+                .gamepad_buttons
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            states.insert(slot, buttons).unwrap_or(0)
+        };
+
+        const MODIFIER_MASK: u32 = PAD_RIGHT_SHOULDER | PAD_RIGHT_THUMB;
+        const DPAD_MASK: u32 = PAD_DPAD_UP | PAD_DPAD_DOWN | PAD_DPAD_LEFT | PAD_DPAD_RIGHT;
+
+        if buttons & MODIFIER_MASK != MODIFIER_MASK {
+            return 0;
+        }
+
+        let newly_pressed = buttons & !previous & DPAD_MASK;
+
+        let height_step = if newly_pressed & PAD_DPAD_UP != 0 && newly_pressed & PAD_DPAD_DOWN == 0
+        {
+            0.01_f32
+        } else if newly_pressed & PAD_DPAD_DOWN != 0 && newly_pressed & PAD_DPAD_UP == 0 {
+            -0.01_f32
+        } else {
+            0.0_f32
+        };
+
+        let forward_step =
+            if newly_pressed & PAD_DPAD_RIGHT != 0 && newly_pressed & PAD_DPAD_LEFT == 0 {
+                0.01_f32
+            } else if newly_pressed & PAD_DPAD_LEFT != 0 && newly_pressed & PAD_DPAD_RIGHT == 0 {
+                -0.01_f32
+            } else {
+                0.0_f32
+            };
+
+        if height_step != 0.0 || forward_step != 0.0 {
+            self.adjust_profile(height_step, forward_step);
+        }
+
+        MODIFIER_MASK | (buttons & DPAD_MASK)
     }
 
     fn shutdown(&self) {
@@ -222,16 +235,17 @@ impl NativeMod for FpSeatHeight {
             let original = (ORIGINAL.load(Ordering::Acquire) as u64).to_ne_bytes();
 
             let restored = unsafe {
-                self.host.memory_ext().patch_live(
-                    slot,
-                    Some(&replacement),
-                    &original,
-                )
+                self.host
+                    .memory_ext()
+                    .patch_live(slot, Some(&replacement), &original)
             };
 
             if restored {
                 ORIGINAL.store(0, Ordering::Release);
-                self.host.log(LogLevel::Info, "FP Seat Height restored the camera vtable entry.");
+                self.host.log(
+                    LogLevel::Info,
+                    "FP Seat Height restored the camera vtable entry.",
+                );
             } else {
                 self.host.log(
                     LogLevel::Error,
@@ -264,11 +278,9 @@ impl FpSeatHeight {
         let expected = current_target.to_ne_bytes();
 
         let installed = unsafe {
-            self.host.memory_ext().patch_live(
-                slot,
-                Some(&expected),
-                &replacement,
-            )
+            self.host
+                .memory_ext()
+                .patch_live(slot, Some(&expected), &replacement)
         };
 
         if installed {
@@ -285,6 +297,40 @@ impl FpSeatHeight {
 
     fn log_error(&self, message: &str) {
         self.host.log(LogLevel::Error, message);
+    }
+
+    fn adjust_profile(&self, height_step: f32, forward_step: f32) {
+        let model = CURRENT_MODEL.load(Ordering::Acquire);
+        if model == 0 {
+            self.host
+                .toast("Enter a vehicle to adjust its seat profile.", 1500);
+            return;
+        }
+
+        if height_step != 0.0 {
+            let current = f32::from_bits(HEIGHT_BITS.load(Ordering::Acquire));
+            let next = (current + height_step).clamp(-0.30, 0.30);
+            HEIGHT_BITS.store(next.to_bits(), Ordering::Release);
+        }
+
+        if forward_step != 0.0 {
+            let current = f32::from_bits(FORWARD_BITS.load(Ordering::Acquire));
+            let next = (current + forward_step).clamp(-0.30, 0.30);
+            FORWARD_BITS.store(next.to_bits(), Ordering::Release);
+        }
+
+        let height = f32::from_bits(HEIGHT_BITS.load(Ordering::Acquire));
+        let forward = f32::from_bits(FORWARD_BITS.load(Ordering::Acquire));
+
+        if let Err(error) = save_profile(model, VehicleProfile { height, forward }) {
+            self.host.log(
+                LogLevel::Error,
+                &format!("Could not save vehicle profile: {error}"),
+            );
+        }
+
+        let message = format!("Height: {:+.2} m | Forward: {:+.2} m", height, forward);
+        self.host.toast(&message, 1500);
     }
 }
 
@@ -303,7 +349,9 @@ fn validate_title(host: Host) -> Result<(), String> {
     }
 
     let mut signature = [0u8; VERSION_SIGNATURE.len()];
-    if !host.memory().read(base + VERSION_SIGNATURE_RVA, &mut signature)
+    if !host
+        .memory()
+        .read(base + VERSION_SIGNATURE_RVA, &mut signature)
         || signature != VERSION_SIGNATURE
     {
         return Err("Game executable fingerprint did not match.".to_owned());
@@ -327,9 +375,7 @@ unsafe extern "win64" fn anchor_update(component: *mut u8) {
         return;
     }
 
-    let original_fn: AnchorUpdateFn = unsafe {
-        std::mem::transmute(original)
-    };
+    let original_fn: AnchorUpdateFn = unsafe { std::mem::transmute(original) };
 
     // Let the game perform its normal camera update first.
     unsafe {
@@ -359,19 +405,12 @@ unsafe extern "win64" fn anchor_update(component: *mut u8) {
     }));
 }
 
-fn apply_height_offset(
-    host: Host,
-    component: usize,
-    height: f32,
-    forward_offset: f32,
-) {
+fn apply_height_offset(host: Host, component: usize, height: f32, forward_offset: f32) {
     let Some(camera) = component.checked_sub(CAMERA_FROM_ANCHOR) else {
         return;
     };
 
-    if read_val::<u64>(host, camera)
-        != Some((host.title_base() + CAMERA_VTABLE_RVA) as u64)
-    {
+    if read_val::<u64>(host, camera) != Some((host.title_base() + CAMERA_VTABLE_RVA) as u64) {
         return;
     }
 
@@ -379,15 +418,11 @@ fn apply_height_offset(
         return;
     };
 
-    let Some(forward) = read_vec3(host, vehicle + 0x50)
-        .and_then(Vec3::normalized)
-    else {
+    let Some(forward) = read_vec3(host, vehicle + 0x50).and_then(Vec3::normalized) else {
         return;
     };
 
-    let Some(up) = read_vec3(host, vehicle + 0x60)
-        .and_then(Vec3::normalized)
-    else {
+    let Some(up) = read_vec3(host, vehicle + 0x60).and_then(Vec3::normalized) else {
         return;
     };
 
@@ -585,9 +620,7 @@ fn save_profile(model: u64, profile: VehicleProfile) -> Result<(), String> {
             writeln!(
                 writer,
                 "{:016X} {:.4} {:.4}",
-                *hash,
-                value.height,
-                value.forward
+                *hash, value.height, value.forward
             )?;
         }
 
@@ -645,8 +678,7 @@ fn vehicle_model_hash(host: Host, vehicle: usize) -> Option<u64> {
     }
 
     // The archetype index is stored at model record + 0x5C.
-    let archetype_index =
-        read_val::<u32>(host, model_record.checked_add(0x5c)?)?;
+    let archetype_index = read_val::<u32>(host, model_record.checked_add(0x5c)?)?;
 
     if archetype_index == 0x003f_ffff {
         return None;
@@ -670,12 +702,7 @@ fn vehicle_model_hash(host: Host, vehicle: usize) -> Option<u64> {
     (hash != 0).then_some(hash)
 }
 
-fn ped_component(
-    host: Host,
-    base: usize,
-    handle: u32,
-    component_id: usize,
-) -> Option<usize> {
+fn ped_component(host: Host, base: usize, handle: u32, component_id: usize) -> Option<usize> {
     if handle & 0x003e_0000 != 0x0006_0000 {
         return None;
     }
@@ -693,7 +720,9 @@ fn ped_component(
     let map = read_val::<u64>(host, base.checked_add(PED_COMP_MAP_RVA)?)? as usize;
     let pools = read_val::<u64>(host, base.checked_add(PED_COMP_POOLS_RVA)?)? as usize;
 
-    let map_index = entity_index.checked_mul(stride)?.checked_add(component_id)?;
+    let map_index = entity_index
+        .checked_mul(stride)?
+        .checked_add(component_id)?;
     let slot_address = map.checked_add(map_index.checked_mul(2)?)?;
 
     if !pointer_is_readable(host, slot_address, 2) {
@@ -711,11 +740,7 @@ fn ped_component(
     }
 
     let pool_base = read_val::<u64>(host, pool_entry)? as usize;
-    let element_size = usize::try_from(read_val::<u64>(
-        host,
-        pool_entry.checked_add(8)?,
-    )?)
-    .ok()?;
+    let element_size = usize::try_from(read_val::<u64>(host, pool_entry.checked_add(8)?)?).ok()?;
 
     if element_size == 0 || element_size > 0x40000 {
         return None;
@@ -731,11 +756,7 @@ fn ped_component(
 }
 
 // Adapted from reqlay/fp-drivecam packed-position handling; see LICENSE and README for attribution.
-fn shifted_packed_position(
-    host: Host,
-    address: usize,
-    delta: Vec3,
-) -> Option<[u8; 16]> {
+fn shifted_packed_position(host: Host, address: usize, delta: Vec3) -> Option<[u8; 16]> {
     let mut input = [0u8; 16];
 
     if !host.memory().read(address, &mut input) {
@@ -762,8 +783,7 @@ fn shifted_packed_position(
     let qx = (x / PACKED_SECTOR_SIZE).trunc();
     let qy = (y / PACKED_SECTOR_SIZE).trunc();
 
-    if qx < i16::MIN as f32 || qx > i16::MAX as f32
-        || qy < i16::MIN as f32 || qy > i16::MAX as f32
+    if qx < i16::MIN as f32 || qx > i16::MAX as f32 || qy < i16::MIN as f32 || qy > i16::MAX as f32
     {
         return None;
     }

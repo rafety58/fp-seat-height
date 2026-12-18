@@ -27,6 +27,21 @@ Hold **Right Alt** while pressing:
 
 Each press changes the corresponding offset by 0.01 metres.
 
+### Controller
+
+Hold **RB (Right Shoulder) + RSB (Right Stick Button)**, then tap a D-pad direction:
+
+| Combination | Action |
+|---|---|
+| RB + RSB + D-pad Up | Raise camera |
+| RB + RSB + D-pad Down | Lower camera |
+| RB + RSB + D-pad Right | Move camera forward |
+| RB + RSB + D-pad Left | Move camera backward |
+
+Each tap changes the corresponding offset by 0.01 metres.
+
+**Note:** RB is also used for weapon handling in GTA VI. Holster your weapon or switch to unarmed before using this adjustment combination.
+
 ## Vehicle profiles
 
 Profiles are stored in `vehicle_profiles.txt` in this mod's PengVIn data directory. A profile is associated with a vehicle model hash, so vehicles sharing a model also share an adjustment.
